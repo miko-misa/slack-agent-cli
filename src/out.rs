@@ -225,6 +225,19 @@ impl Out {
         }
     }
 
+    /// A file that was saved: path, size and type, or one JSON row.
+    pub fn saved(&mut self, id: &str, name: &str, path: &str, bytes: u64, mimetype: &str) {
+        let kind: String =
+            mimetype.chars().filter(|c| c.is_ascii_alphanumeric() || "/.+-_".contains(*c)).take(60).collect();
+        if self.json {
+            let row = json!({"type": "file", "id": id, "name": clean_line(name), "path": path,
+                             "size": bytes, "mimetype": kind});
+            return self.row(row);
+        }
+        let kind = if kind.is_empty() { String::new() } else { format!(" {kind}") };
+        self.line(&format!("{} {}{kind}", shell(path), size(bytes)));
+    }
+
     /// Writes everything, after one last check for tokens. A closed pipe does not
     /// change what happened in Slack.
     pub fn finish(self) {
@@ -244,7 +257,7 @@ fn local(ts: &str, zone: &TimeZone) -> Option<ZonedDateTime> {
     Some(Timestamp::from_second(seconds).ok()?.to_zoned_datetime(zone.clone()))
 }
 
-fn size(bytes: u64) -> String {
+pub fn size(bytes: u64) -> String {
     match bytes {
         0..1_000 => format!("{bytes}B"),
         1_000..1_000_000 => format!("{}KB", bytes / 1_000),
@@ -252,13 +265,25 @@ fn size(bytes: u64) -> String {
     }
 }
 
-/// Quotes an argument for a POSIX shell when it needs it.
+fn plain(arg: &str) -> bool {
+    !arg.is_empty() && arg.chars().all(|c| c.is_alphanumeric() || "-_./:@%+=,".contains(c))
+}
+
+/// Quotes an argument for a POSIX shell when it needs it, as one plain line.
 fn quote(arg: &str) -> String {
-    let safe = |c: char| c.is_alphanumeric() || "-_./:@%+=,".contains(c);
-    if !arg.is_empty() && arg.chars().all(safe) {
+    if plain(arg) {
         return arg.to_string();
     }
     format!("'{}'", clean_line(arg).replace('\'', "'\\''"))
+}
+
+/// Quotes for a POSIX shell without changing anything, for paths that must stay
+/// exact. Their lines were checked before.
+fn shell(arg: &str) -> String {
+    if plain(arg) {
+        return arg.to_string();
+    }
+    format!("'{}'", arg.replace('\'', "'\\''"))
 }
 
 #[cfg(test)]
@@ -272,6 +297,8 @@ mod tests {
         assert_eq!(quote("a b"), "'a b'");
         assert_eq!(quote("it's $HOME"), "'it'\\''s $HOME'");
         assert_eq!(quote(""), "''");
+        assert_eq!(shell("/Users/a  b/x"), "'/Users/a  b/x'");
+        assert_eq!(shell("/Users/a/.cache/slka/files/F1-a.png"), "/Users/a/.cache/slka/files/F1-a.png");
     }
 
     /// Nothing that other people wrote may start at the left edge.

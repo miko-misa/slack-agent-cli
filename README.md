@@ -65,7 +65,7 @@ change. The token is stored in `~/.config/slka/tokens`, readable only by you.
 Add one line to `AGENTS.md` or `CLAUDE.md`:
 
 ```markdown
-Use `slka` for Slack. Run `slka help` first (about 250 tokens).
+Use `slka` for Slack. Run `slka help` first (about 270 tokens).
 ```
 
 ## Commands
@@ -78,6 +78,7 @@ edit MSG TEXT        replace the whole text
 edit MSG --sub OLD NEW   replace one exact match, keep formatting
 delete MSG...
 react MSG EMOJI [--remove]
+download FILE|MSG... save attached files, print their paths
 find TEXT            channels and people by name
 api METHOD [k=v...]  any Slack Web API method
 auth                 add or check a token
@@ -86,6 +87,10 @@ auth                 add or check a token
 `TARGET` is a channel (`general`), a person (`@sato`), a message handle, or a
 Slack URL or ID. `slka help CMD` explains one command, and `--json` prints one
 JSON object per line.
+
+`download` takes a file ID from `read` output (`[file F0ABC1234 a.png 1.2MB]`)
+or a message, and saves to `~/.cache/slka/files` unless `-o DIR` is given. It
+never deletes what it saved; remove the files when you no longer need them.
 
 | Exit code | Meaning |
 |---|---|

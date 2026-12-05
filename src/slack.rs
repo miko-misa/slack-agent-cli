@@ -5,8 +5,9 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use ureq::http::Uri;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-use ureq::{Agent, Timeout};
+use ureq::{Agent, BodyReader, Timeout};
 
 use crate::error::{Error, Result};
 use crate::token::{SecretToken, mask};
@@ -16,6 +17,9 @@ const REQUEST: Duration = Duration::from_secs(20);
 const COMMAND: Duration = Duration::from_secs(60);
 const MAX_BODY: u64 = 10 << 20;
 const RETRIES: u32 = 2;
+/// The only server that receives the token besides the API.
+const FILES: &str = "files.slack.com";
+const REDIRECTS: usize = 3;
 
 /// Refusals about authentication, permission or the form of the request. The
 /// documentation of all five methods in `WRITES` lists them.
@@ -117,6 +121,13 @@ enum Failure {
     Limited(Duration),
     /// The request went out, and then something broke.
     Lost(String),
+}
+
+/// A file transfer that has started.
+pub struct Download {
+    /// The media type of the reply, in lower case, without parameters.
+    pub kind: String,
+    pub body: BodyReader<'static>,
 }
 
 pub struct Client {
@@ -239,6 +250,133 @@ impl Client {
         }
         Ok(Reply { text, json, scopes })
     }
+
+    /// Starts to download a file from Slack's file server. Every address, the
+    /// first one and each redirect, must pass `allowed` before a request is made,
+    /// so the token never goes anywhere else. Ends by the deadline, body included.
+    pub fn download(&self, token: &SecretToken, url: &str, deadline: Instant) -> Result<Download> {
+        let test = test_origin();
+        let mut uri: Uri =
+            url.parse().map_err(|_| refused("Slack gave a download address that is not valid"))?;
+        for hop in 0..=REDIRECTS {
+            if !allowed(&uri, test.as_ref()) {
+                let host = host(&uri);
+                return Err(refused(&if hop == 0 {
+                    format!("the file is on {host}, not on Slack; the token was not sent there")
+                } else {
+                    format!(
+                        "Slack sent this to {host} instead of the file (no access?); the token was not sent there"
+                    )
+                }));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Error::Network(format!("{FILES}: no time left")));
+            }
+            let response = self
+                .agent
+                .get(uri.clone())
+                .config()
+                .timeout_global(Some(left))
+                .build()
+                .header("Authorization", format!("Bearer {}", token.expose()))
+                .call()
+                .map_err(|e| Error::Network(format!("{FILES}: {}", describe(&e))))?;
+            let status = response.status().as_u16();
+            let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok());
+            match status {
+                200 => {
+                    let kind = header("content-type").unwrap_or_default();
+                    let kind = kind.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+                    return Ok(Download { kind, body: response.into_body().into_with_config().reader() });
+                }
+                301 | 302 | 303 | 307 | 308 => {
+                    let next = header("location").and_then(|l| redirect(&uri, l));
+                    uri = next.ok_or_else(|| refused("Slack redirected to an address that is not valid"))?;
+                }
+                429 => {
+                    let wait = header("retry-after").and_then(|v| v.trim().parse().ok()).unwrap_or(5u64);
+                    let detail = format!("{FILES}: try again in {wait} s");
+                    return Err(Error::Slack { error: "ratelimited".into(), detail });
+                }
+                500.. => return Err(Error::Network(format!("{FILES} answered HTTP {status}"))),
+                _ => {
+                    let error = match status {
+                        401 | 403 => "no_access",
+                        404 | 410 => "file_not_found",
+                        _ => "bad_reply",
+                    };
+                    let detail = format!("{FILES} answered HTTP {status}");
+                    return Err(Error::Slack { error: error.into(), detail });
+                }
+            }
+        }
+        Err(refused("Slack redirected too often"))
+    }
+}
+
+fn refused(detail: &str) -> Error {
+    Error::Slack { error: "not_downloaded".into(), detail: detail.into() }
+}
+
+/// Whether the token may be sent to this address: HTTPS to files.slack.com on
+/// the usual port, with nothing that a parser could read in two ways. `test` is
+/// the fake Slack of the tests; release builds never have one.
+pub fn allowed(uri: &Uri, test: Option<&Uri>) -> bool {
+    let Some(authority) = uri.authority() else { return false };
+    if authority.as_str().contains('@') {
+        return false;
+    }
+    if let Some(test) = test
+        && uri.scheme() == test.scheme()
+        && Some(authority) == test.authority()
+    {
+        return true;
+    }
+    let authority = authority.as_str().to_ascii_lowercase();
+    uri.scheme_str() == Some("https") && (authority == FILES || authority == format!("{FILES}:443"))
+}
+
+/// Where a redirect leads. Only full addresses and paths on the same server are
+/// understood; anything else is refused.
+fn redirect(from: &Uri, location: &str) -> Option<Uri> {
+    if location.starts_with('/') && !location.starts_with("//") {
+        return format!("{}://{}{location}", from.scheme_str()?, from.authority()?).parse().ok();
+    }
+    let uri: Uri = location.parse().ok()?;
+    (uri.scheme().is_some() && uri.authority().is_some()).then_some(uri)
+}
+
+/// Only the host is ever shown: the rest of an address can carry a signature.
+fn host(uri: &Uri) -> String {
+    let host: String = uri.host().unwrap_or("an unknown place").chars().take(80).collect();
+    crate::render::clean_line(&host)
+}
+
+/// How long one file may take: a minute, and ten seconds for every megabyte, up
+/// to half an hour. Tests can make it shorter.
+pub fn transfer_time(bytes: u64) -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(seconds) = std::env::var("SLKA_TEST_DEADLINE").ok().and_then(|s| s.parse().ok()) {
+        return Duration::from_secs_f64(seconds);
+    }
+    Duration::from_secs((60 + bytes / 100_000).min(1800))
+}
+
+/// Why reading a download stopped.
+pub fn reason(error: &std::io::Error) -> String {
+    match error.get_ref().and_then(|e| e.downcast_ref::<ureq::Error>()) {
+        Some(error) => describe(error),
+        None => mask(&error.to_string()),
+    }
+}
+
+fn test_origin() -> Option<Uri> {
+    #[cfg(debug_assertions)]
+    if let Ok(url) = std::env::var("SLKA_TEST_URL") {
+        return url.parse().ok();
+    }
+    None
 }
 
 /// The error for an `"ok": false` reply, or `None` for success.
@@ -364,6 +502,87 @@ mod tests {
             failure(Kind::Read, "x.y", &json!({"ok": false, "error": "fatal_error"})).unwrap().exit(),
             1
         );
+    }
+
+    fn uri(text: &str) -> Uri {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn sends_the_token_only_to_slack_files() {
+        let ok = |text: &str| text.parse::<Uri>().is_ok_and(|u| allowed(&u, None));
+        for good in [
+            "https://files.slack.com/files-pri/T1-F1/a.png",
+            "https://FILES.Slack.com/files-pri/T1-F1/download/a.png",
+            "https://files.slack.com:443/x",
+        ] {
+            assert!(ok(good), "{good}");
+        }
+        for bad in [
+            "http://files.slack.com/x",
+            "https://files.slack.com.evil.example/x",
+            "https://evil.example/files.slack.com",
+            "https://files.slack.com@evil.example/x",
+            "https://user:pw@files.slack.com/x",
+            "https://files.slack.com:444/x",
+            "https://files.slack.com:0443/x",
+            "https://files.slack.com:/x",
+            "https://files.slack.com:abc/x",
+            "https://files.slack.com./x",
+            "https://files%2eslack.com/x",
+            "https://fіles.slack.com/x",
+            "https://xn--fles-ojd.slack.com/x",
+            "https://files.slack.com\\@evil.example/x",
+            "https://slack.com/x",
+            "https://acme.slack.com/x",
+            "https://slack-files.com/x",
+            "/files-pri/x",
+            "//files.slack.com/x",
+            "files.slack.com/x",
+        ] {
+            assert!(!ok(bad), "{bad}");
+        }
+        // The fake Slack counts only in tests, and only with its exact origin.
+        let test = uri("http://127.0.0.1:4000/api/");
+        assert!(allowed(&uri("http://127.0.0.1:4000/files/a"), Some(&test)));
+        assert!(!allowed(&uri("http://127.0.0.1:4001/files/a"), Some(&test)));
+        assert!(!allowed(&uri("https://127.0.0.1:4000/files/a"), Some(&test)));
+        assert!(!allowed(&uri("http://localhost:4000/files/a"), Some(&test)));
+        assert!(allowed(&uri("https://files.slack.com/a"), Some(&test)));
+    }
+
+    #[test]
+    fn follows_redirects_only_as_written() {
+        let from = uri("https://files.slack.com/files-pri/T1-F1/a.png");
+        let to = |l: &str| redirect(&from, l).map(|u| u.to_string());
+        assert_eq!(
+            to("/files-pri/T1-F1/b.png").as_deref(),
+            Some("https://files.slack.com/files-pri/T1-F1/b.png")
+        );
+        assert_eq!(to("https://acme.slack.com/?redir=x").as_deref(), Some("https://acme.slack.com/?redir=x"));
+        // Only full addresses and paths from the root are understood.
+        for bad in [
+            "//evil.example/x",
+            "//files.slack.com/b.png",
+            "b.png",
+            "../b.png",
+            "",
+            "evil.example/x",
+            "https://",
+        ] {
+            assert!(redirect(&from, bad).is_none(), "{bad}");
+        }
+        let odd = redirect(&from, "/\\evil.example/x");
+        assert!(odd.is_none_or(|u| u.host() == Some("files.slack.com")));
+        assert_eq!(host(&uri("https://acme.slack.com/?sig=secret")), "acme.slack.com");
+    }
+
+    #[test]
+    fn gives_big_files_more_time() {
+        assert_eq!(transfer_time(0), Duration::from_secs(60));
+        assert_eq!(transfer_time(1_000_000), Duration::from_secs(70));
+        assert_eq!(transfer_time(100_000_000), Duration::from_secs(1060));
+        assert_eq!(transfer_time(4_000_000_000), Duration::from_secs(1800));
     }
 
     #[test]

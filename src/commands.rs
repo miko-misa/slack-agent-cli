@@ -8,6 +8,7 @@ use jiff::Timestamp;
 use serde_json::Value;
 
 use crate::args::{Change, Command, Global, Text};
+use crate::download;
 use crate::error::{Error, Result};
 use crate::handles::Record;
 use crate::help;
@@ -65,7 +66,8 @@ fn dispatch(global: &Global, command: Command, out: &mut Out) -> Result<u8> {
     // Read standard input first, so that a slow pipe does not use up the deadline.
     let command = with_stdin(command)?;
     let none = || Error::Auth("no token yet. Run: slka auth".into());
-    let store = Store::open(&home()?, false)?.ok_or_else(none)?;
+    let home = home()?;
+    let store = Store::open(&home, false)?.ok_or_else(none)?;
     let workspaces = token::load(&store)?;
     token::choose(&workspaces, global.workspace.as_deref())?;
     let client = Client::new();
@@ -83,6 +85,9 @@ fn dispatch(global: &Global, command: Command, out: &mut Out) -> Result<u8> {
         Command::Edit { target, change } => edit(&app, &target, change, out),
         Command::Delete { targets } => each(&targets, out, |target, out| delete(&app, target, out)),
         Command::React { target, emoji, remove } => react(&app, &target, &emoji, remove, out),
+        Command::Download { targets, dir, max } => {
+            download::run(&app, &home, &targets, dir.as_deref(), max, out)
+        }
         Command::Find { text } => find(&app, &text, out),
         Command::Api { method, params, body } => api(&app, &method, &params, body, out),
         _ => Err(Error::Usage("run: slka help".into())),

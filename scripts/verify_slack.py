@@ -10,17 +10,21 @@ channel it creates. The token is read from a hidden prompt and never printed.
   verify_slack.py edge      markdown_text corner cases, long text, search hits in threads
   verify_slack.py manual    T2 and T8 (after typing two messages by hand)
   verify_slack.py compare   search vs history, structure of edits, thread windows
-  verify_slack.py cleanup   archive the test channel
+  verify_slack.py files     T11: upload a synthetic PNG, then see how its download URL answers
+  verify_slack.py cleanup   delete the uploaded file and archive the test channel
 """
 import getpass
+import hashlib
 import json
 import os
 import re
 import sys
+import struct
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 HOME = os.path.expanduser("~")
 CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "slka")
@@ -496,11 +500,69 @@ def cmd_manual():
         show("result", 'no hand-typed message containing "削除"')
 
 
+def png(width, height):
+    """A small valid PNG with a gradient, made without any library."""
+    rows = b""
+    for y in range(height):
+        rows += b"\x00" + b"".join(bytes((x * 255 // width, y * 255 // height, 128)) for x in range(width))
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+
+
+def probe(url, token):
+    """One GET without following redirects. Shows only status, host and type."""
+    headers = {"User-Agent": "slka-verify"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    try:
+        with OPENER.open(urllib.request.Request(url, headers=headers), timeout=30) as response:
+            body = response.read()
+            return response.status, response.headers.get("Content-Type"), None, body
+    except urllib.error.HTTPError as error:
+        where = error.headers.get("Location")
+        host = urllib.parse.urlsplit(urllib.parse.urljoin(url, where)).hostname if where else None
+        return error.code, error.headers.get("Content-Type"), host, b""
+
+
+def cmd_files():
+    _team, _user, token = load()
+    chan, name = channel(token)
+    data = png(64, 48)
+    upload = must(token, "files.getUploadURLExternal", filename="slka probe 1.png", length=str(len(data)))
+    show("upload url host", urllib.parse.urlsplit(upload["upload_url"]).hostname)
+    request = urllib.request.Request(upload["upload_url"], data=data, headers={"User-Agent": "slka-verify"})
+    with OPENER.open(request, timeout=30) as response:
+        show("upload status", response.status)
+    must(token, "files.completeUploadExternal", channel_id=chan, files=[{"id": upload["file_id"], "title": "slka probe"}])
+    state = load_state()
+    state.setdefault("files", []).append(upload["file_id"])
+    write_private(STATE, json.dumps(state))
+    time.sleep(3)
+    info = must(token, "files.info", file=upload["file_id"])["file"]
+    print("T11 file %s in %s, sha256 %s, %d bytes" % (upload["file_id"], name, hashlib.sha256(data).hexdigest()[:16], len(data)))
+    for key in ("name", "title", "mimetype", "filetype", "mode", "is_external", "file_access", "size"):
+        show(key, info.get(key))
+    for key in ("url_private", "url_private_download", "permalink"):
+        show(key + " host", urllib.parse.urlsplit(info.get(key) or "").hostname)
+    for key in ("url_private", "url_private_download"):
+        for label, with_token in (("with token", token), ("without token", None)):
+            status, kind, redirect, body = probe(info[key], with_token)
+            same = body == data
+            show("%s %s" % (key, label), "HTTP %s, %s, redirect to %s, %d bytes, same as uploaded: %s"
+                 % (status, kind, redirect, len(body), same))
+
+
 def cmd_cleanup():
     _team, _user, token = load()
     state = load_state()
     if not state.get("channel"):
         die("no test channel recorded")
+    for file in state.get("files", []):
+        print("delete %s: %s" % (file, api(token, "files.delete", file=file).get("error") or "ok"))
     body = api(token, "conversations.archive", channel=state["channel"])
     print("archive %s: %s" % (state["name"], body.get("error") or "ok"))
     if body.get("ok"):
@@ -508,7 +570,7 @@ def cmd_cleanup():
 
 
 if __name__ == "__main__":
-    commands = {"link": cmd_link, "auth": cmd_auth, "auto": cmd_auto, "edge": cmd_edge, "manual": cmd_manual, "compare": cmd_compare, "cleanup": cmd_cleanup}
+    commands = {"link": cmd_link, "auth": cmd_auth, "auto": cmd_auto, "edge": cmd_edge, "manual": cmd_manual, "compare": cmd_compare, "files": cmd_files, "cleanup": cmd_cleanup}
     if len(sys.argv) < 2 or sys.argv[1] not in commands:
         sys.exit(__doc__)
     try:

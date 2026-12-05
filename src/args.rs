@@ -2,6 +2,7 @@
 //! only `-x...` and `--x...` (a letter right after the dashes) count as options,
 //! and an unknown one is an error instead of becoming text.
 
+use crate::download::{DEFAULT_MAX, MAX};
 use crate::error::{Error, Result};
 
 #[derive(Debug, Default, PartialEq)]
@@ -33,13 +34,14 @@ pub enum Command {
     Edit { target: String, change: Change },
     Delete { targets: Vec<String> },
     React { target: String, emoji: String, remove: bool },
+    Download { targets: Vec<String>, dir: Option<String>, max: u64 },
     Find { text: String },
     Api { method: String, params: Vec<(String, String)>, body: Option<Text> },
     Auth { check: bool, remove: bool, open: bool },
 }
 
-pub const COMMANDS: [&str; 10] =
-    ["read", "search", "post", "edit", "delete", "react", "find", "api", "auth", "help"];
+pub const COMMANDS: [&str; 11] =
+    ["read", "search", "post", "edit", "delete", "react", "download", "find", "api", "auth", "help"];
 
 /// Option name and how many values follow it.
 fn options(command: &str) -> &'static [(&'static str, usize)] {
@@ -48,6 +50,7 @@ fn options(command: &str) -> &'static [(&'static str, usize)] {
         "search" => &[("-n", 1), ("-p", 1), ("-C", 1)],
         "edit" => &[("--sub", 2)],
         "react" => &[("--remove", 0)],
+        "download" => &[("-o", 1), ("--max", 1)],
         "api" => &[("--body", 1)],
         "auth" => &[("--check", 0), ("--remove", 0), ("--open", 0)],
         _ => &[],
@@ -139,6 +142,23 @@ fn lex(command: &str, args: &[String]) -> Result<Parsed> {
         parsed.options.push((name, values));
     }
     Ok(parsed)
+}
+
+/// `500MB`, `2GB`, `800KB` or bytes, counted by thousands like the output.
+fn bytes(text: &str) -> Result<u64> {
+    let upper = text.to_ascii_uppercase();
+    let (digits, unit) = upper.split_at(upper.find(|c: char| !c.is_ascii_digit()).unwrap_or(upper.len()));
+    let unit = match unit {
+        "" | "B" => 1,
+        "KB" => 1_000,
+        "MB" => 1_000_000,
+        "GB" => 1_000_000_000,
+        _ => 0,
+    };
+    match digits.parse::<u64>().ok().and_then(|n| n.checked_mul(unit)) {
+        Some(n) if (1..=MAX).contains(&n) => Ok(n),
+        _ => Err(Error::Usage("--max takes a size such as 500MB or 2GB, at most 4GB".into())),
+    }
 }
 
 fn text(word: Word) -> Result<Text> {
@@ -253,6 +273,13 @@ pub fn parse(args: &[String]) -> Result<(Global, Command)> {
                 return Err(Error::Usage("EMOJI is a name such as +1 or white_check_mark".into()));
             }
             Command::React { target: words.remove(0).text, emoji, remove: p.flag("--remove") }
+        }
+        "download" => {
+            if words.is_empty() {
+                return Err(Error::Usage("download FILE|MSG... [-o DIR] [--max 100MB]".into()));
+            }
+            let max = p.value("--max").map_or(Ok(DEFAULT_MAX), |v| bytes(&v))?;
+            Command::Download { dir: p.value("-o"), max, targets: strings(words) }
         }
         "find" => {
             let text = strings(words).join(" ");

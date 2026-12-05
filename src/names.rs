@@ -76,6 +76,11 @@ pub fn is_channel(id: &str) -> bool {
     id.starts_with(['C', 'G', 'D']) && is_id(id)
 }
 
+/// A file ID. It becomes part of a path, so its length is limited too.
+pub fn is_file(id: &str) -> bool {
+    id.starts_with('F') && id.len() <= 21 && is_id(id)
+}
+
 fn is_id(id: &str) -> bool {
     id.len() >= 8 && id.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
 }

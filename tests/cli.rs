@@ -5,7 +5,7 @@ mod fake;
 use std::collections::HashSet;
 use std::process::Stdio;
 
-use fake::{Fault, GENERAL, ME, Slack, rich, token, ts, user, words};
+use fake::{Fault, GENERAL, ME, Route, Server, Slack, rich, token, ts, user, words};
 use serde_json::{Value, json};
 
 const TANAKA: &str = "U0000002";
@@ -838,6 +838,307 @@ fn a_write_that_stops_halfway_loses_nothing() {
         assert_eq!(words(handle), 3, "{line}");
         assert!(slack.ok(&["read", handle, "-n", "1"]).contains(text));
     }
+}
+
+// ------------------------------------------------------------------ downloads
+
+/// Bytes that are not text, so that any change on the way shows.
+fn picture() -> Vec<u8> {
+    (0..=255u8).cycle().take(3000).collect()
+}
+
+/// A picture in the fake Slack. Returns the path it is served at.
+fn with_file(slack: &Slack, id: &str, name: &str) -> String {
+    slack.state().add_file(id, name, "image/png", &picture())
+}
+
+fn files(slack: &Slack) -> std::path::PathBuf {
+    slack.home.canonicalize().unwrap().join(".cache/slka/files")
+}
+
+/// Every name in a folder, temporary files included.
+fn listing(dir: &std::path::Path) -> Vec<String> {
+    let names = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap());
+    let mut names: Vec<String> = names.collect();
+    names.sort();
+    names
+}
+
+fn no_secret(out: &str, err: &str) {
+    assert!(!out.contains(&token()) && !err.contains(&token()), "{out}{err}");
+}
+
+fn authorization(gets: &[(String, Vec<(String, String)>)]) -> Vec<Option<String>> {
+    let header =
+        |h: &Vec<(String, String)>| h.iter().find(|(n, _)| n == "authorization").map(|(_, v)| v.clone());
+    gets.iter().map(|(_, h)| header(h)).collect()
+}
+
+#[test]
+fn downloads_a_file_for_the_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let slack = Slack::start();
+    with_file(&slack, "F0000001", "page 1.png");
+    let out = slack.ok(&["download", "F0000001"]);
+    let path = files(&slack).join("F0000001-page_1.png");
+    assert_eq!(out, format!("{} 3KB image/png\n", path.display()));
+    assert_eq!(std::fs::read(&path).unwrap(), picture());
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!((mode(&path), mode(&files(&slack))), (0o600, 0o700));
+    assert_eq!(authorization(&slack.state().gets), [Some(format!("Bearer {}", token()))]);
+
+    // Saving again replaces the file and leaves nothing else behind.
+    let row: Value = serde_json::from_str(&slack.ok(&["download", "F0000001", "--json"])).unwrap();
+    assert_eq!(row["type"], "file");
+    assert_eq!((row["path"].as_str(), row["size"].as_u64()), (path.to_str(), Some(3000)));
+    assert_eq!(listing(&files(&slack)), ["F0000001-page_1.png"]);
+
+    // A link to the file works too, and so does a folder of one's own.
+    let mine = slack.home.join("mine");
+    std::fs::create_dir(&mine).unwrap();
+    let link = "https://acme.slack.com/files/U0000001/F0000001/page_1.png";
+    let out = slack.ok(&["download", link, "-o", mine.to_str().unwrap()]);
+    let real = mine.canonicalize().unwrap();
+    assert!(out.starts_with(&format!("{}/F0000001-page_1.png 3KB", real.display())), "{out}");
+
+    let (code, _, err) = slack.run(&["read", "F0000001"]);
+    assert!(code == 1 && err.contains("slka download"), "{err}");
+}
+
+#[test]
+fn downloads_the_files_of_a_message() {
+    let slack = Slack::start();
+    with_file(&slack, "F0000001", "a.png");
+    with_file(&slack, "F0000002", "b.png");
+    {
+        let mut s = slack.state();
+        let at = s.add(GENERAL, 1, ME, "two files");
+        s.get(GENERAL, &at).unwrap()["files"] = json!([
+            {"id": "F0000001", "name": "a.png", "size": 3000},
+            {"id": "F0000002", "name": "b.png", "size": 3000}]);
+        s.add(GENERAL, 2, ME, "no files");
+    }
+    let handle = slack.handle(&["read", "general"], "two files");
+    // F0000001 is asked for twice and saved once.
+    let out = slack.ok(&["download", &handle, "F0000001"]);
+    assert_eq!(out.lines().count(), 2, "{out}");
+    assert_eq!(slack.state().gets.len(), 2);
+    assert_eq!(listing(&files(&slack)), ["F0000001-a.png", "F0000002-b.png"]);
+
+    let empty = slack.handle(&["read", "general"], "no files");
+    let (code, out, err) = slack.run(&["download", &empty, "F0000001"]);
+    assert_eq!((code, out.lines().count()), (3, 1), "{err}");
+    assert!(err.starts_with(&format!("err target {empty}: this message has no files")), "{err}");
+}
+
+#[test]
+fn the_token_goes_to_slack_only() {
+    let slack = Slack::start();
+    let elsewhere = Server::start();
+    let path = with_file(&slack, "F0000001", "a.png");
+    // Another host, or the same host on another port, is never asked.
+    let away = format!("{}/signin?sig=SIGNED123", elsewhere.origin);
+    for status in [301, 302, 303, 307, 308] {
+        slack.state().route(&path, Route::redirect(status, &away));
+        let (code, out, err) = slack.run(&["download", "F0000001"]);
+        assert!(code == 1 && out.is_empty(), "{err}");
+        let expected = "err not_downloaded F0000001: Slack sent this to 127.0.0.1 instead of the file";
+        assert!(err.starts_with(expected) && !err.contains("SIGNED123"), "{err}");
+        no_secret(&out, &err);
+    }
+    slack.state().file("F0000001")["url_private_download"] = json!(format!("{}/a.png", elsewhere.origin));
+    let (code, _, err) = slack.run(&["download", "F0000001"]);
+    assert!(code == 1 && err.contains("the file is on 127.0.0.1, not on Slack"), "{err}");
+    assert!(elsewhere.gets().is_empty());
+    let every = slack.state().gets.clone();
+    assert_eq!(every.len(), 5);
+    assert!(authorization(&every).iter().all(|a| *a == Some(format!("Bearer {}", token()))));
+
+    // A redirect on Slack's own server is followed, with the token.
+    let url = format!("{}{path}", slack.state().origin);
+    slack.state().file("F0000001")["url_private_download"] = json!(url);
+    slack.state().route(&path, Route::redirect(302, "/files-pri/moved"));
+    slack.state().route("/files-pri/moved", Route::file("image/png", &picture()));
+    slack.ok(&["download", "F0000001"]);
+    let gets = slack.state().gets[5..].to_vec();
+    let paths: Vec<&str> = gets.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(paths, [path.as_str(), "/files-pri/moved"]);
+    let bearer = Some(format!("Bearer {}", token()));
+    assert_eq!(authorization(&gets), [bearer.clone(), bearer]);
+
+    // Endless and broken redirects stop.
+    slack.state().route("/files-pri/loop", Route::redirect(302, "/files-pri/loop"));
+    for (location, why) in [
+        ("/files-pri/loop", "too often"),
+        ("", "not valid"),
+        ("http://[bad", "not valid"),
+        ("//evil.example/x", "not valid"),
+    ] {
+        slack.state().route(&path, Route::redirect(302, location));
+        slack.state().gets.clear();
+        let (code, _, err) = slack.run(&["download", "F0000001"]);
+        assert!(code == 1 && err.contains(why), "{location}: {err}");
+        assert!(slack.state().gets.len() <= 4);
+    }
+    assert!(elsewhere.gets().is_empty());
+}
+
+#[test]
+fn refuses_what_it_should_not_fetch() {
+    let slack = Slack::start();
+    for (id, change, code, why) in [
+        ("F0000001", json!({"is_external": true, "mode": "external"}), "external_file", "outside Slack"),
+        ("F0000002", json!({"mode": "tombstone"}), "no_file", "(tombstone)"),
+        ("F0000003", json!({"file_access": "check_file_info"}), "no_access", "(check_file_info)"),
+        ("F0000004", json!({"url_private": null, "url_private_download": null}), "no_file", "no download"),
+    ] {
+        with_file(&slack, id, "a.png");
+        for (key, value) in change.as_object().unwrap() {
+            slack.state().file(id)[key] = value.clone();
+        }
+        let (exit, _, err) = slack.run(&["download", id]);
+        assert!(exit == 1 && err.starts_with(&format!("err {code} {id}: ")) && err.contains(why), "{err}");
+    }
+    with_file(&slack, "F0000005", "a.png");
+    let (exit, _, err) = slack.run(&["download", "F0000005", "--max", "2KB"]);
+    assert!(exit == 2 && err.contains("has 3KB, over --max 2KB; add --max 1MB"), "{err}");
+    assert!(slack.state().gets.is_empty());
+    slack.ok(&["download", "F0000005", "--max", "3000"]);
+    let (exit, _, err) = slack.run(&["download", "F0000005", "--max", "5GB"]);
+    assert!(exit == 2 && err.contains("at most 4GB"), "{err}");
+}
+
+#[test]
+fn a_failed_download_keeps_what_was_there() {
+    let slack = Slack::start();
+    let path = with_file(&slack, "F0000001", "a.png");
+    slack.ok(&["download", "F0000001"]);
+    let saved = files(&slack).join("F0000001-a.png");
+    let mut longer = picture();
+    longer.push(0);
+    let mut torn = Route::file("image/png", &picture());
+    torn.cut = Some(1000);
+    for (route, code) in [
+        (Route::file("text/html; charset=utf-8", b"<html>sign in</html>"), "no_access"),
+        (Route::file("image/png", &longer), "bad_reply"),
+        (Route::file("image/png", &picture()[..100]), "network"),
+        (torn, "network"),
+        (Route::status(403), "no_access"),
+        (Route::status(404), "file_not_found"),
+        (Route::status(500), "network"),
+    ] {
+        slack.state().route(&path, route);
+        let (exit, out, err) = slack.run(&["download", "F0000001"]);
+        assert!(exit == 1 && out.is_empty() && err.starts_with(&format!("err {code} F0000001: ")), "{err}");
+        assert_eq!(std::fs::read(&saved).unwrap(), picture());
+        assert_eq!(listing(&files(&slack)), ["F0000001-a.png"]);
+        no_secret(&out, &err);
+    }
+}
+
+/// `data` as gzip in stored blocks: not smaller, but a real encoding to undo.
+fn gzip(data: &[u8]) -> Vec<u8> {
+    let mut crc = !0u32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255];
+    let chunks: Vec<&[u8]> = data.chunks(65_535).collect();
+    for (i, chunk) in chunks.iter().enumerate() {
+        out.push(u8::from(i + 1 == chunks.len()));
+        let len = u16::try_from(chunk.len()).unwrap();
+        out.extend(len.to_le_bytes());
+        out.extend((!len).to_le_bytes());
+        out.extend(*chunk);
+    }
+    out.extend((!crc).to_le_bytes());
+    out.extend(u32::try_from(data.len()).unwrap().to_le_bytes());
+    out
+}
+
+#[test]
+fn counts_what_is_saved() {
+    let slack = Slack::start();
+    let path = with_file(&slack, "F0000001", &format!("{}.png", token()));
+    // A name that looks like a token is hidden in the name as well, so the
+    // printed path is the real one.
+    let (code, out, err) = slack.run(&["download", "F0000001"]);
+    assert_eq!(code, 0, "{err}");
+    no_secret(&out, &err);
+    let printed = out.split(' ').next().unwrap();
+    assert!(std::path::Path::new(printed).is_file(), "{out}");
+    assert_eq!(listing(&files(&slack)), ["F0000001-masked.png"]);
+
+    // Compressed on the way: the size that counts is the one after.
+    let mut packed = Route::file("image/png", &gzip(&picture()));
+    packed.headers.push(("Content-Encoding".into(), "gzip".into()));
+    slack.state().route(&path, packed);
+    slack.ok(&["download", "F0000001"]);
+    assert_eq!(std::fs::read(files(&slack).join("F0000001-masked.png")).unwrap(), picture());
+
+    // Without a size from Slack, --max is the limit.
+    slack.state().file("F0000001")["size"] = Value::Null;
+    let (code, _, err) = slack.run(&["download", "F0000001", "--max", "2KB"]);
+    assert!(code == 2 && err.contains("larger than --max 2KB"), "{err}");
+    slack.ok(&["download", "F0000001"]);
+    assert_eq!(listing(&files(&slack)), ["F0000001-masked.png"]);
+}
+
+#[test]
+fn a_download_keeps_to_its_deadline() {
+    use std::time::{Duration, Instant};
+    let slack = Slack::start();
+    let path = with_file(&slack, "F0000001", "a.png");
+    let run = |seconds: &str| {
+        let started = Instant::now();
+        let mut command = slack.command(&["download", "F0000001"]);
+        let done = command.env("SLKA_TEST_DEADLINE", seconds).output().unwrap();
+        (done.status.code(), String::from_utf8(done.stderr).unwrap(), started.elapsed())
+    };
+    // The body stops coming.
+    let mut stalled = Route::file("image/png", &picture());
+    (stalled.cut, stalled.hang) = (Some(1000), Some(Duration::from_secs(8)));
+    slack.state().route(&path, stalled);
+    let (code, err, took) = run("2");
+    assert!(code == Some(1) && err.starts_with("err network F0000001: "), "{err}");
+    assert!(took < Duration::from_secs(6), "{took:?}");
+    assert!(!files(&slack).exists() || listing(&files(&slack)).is_empty());
+
+    // Each step is quick enough, but not the two together.
+    let slow = Duration::from_millis(1500);
+    slack.state().route(&path, Route { wait: Some(slow), ..Route::redirect(302, "/files-pri/next") });
+    slack
+        .state()
+        .route("/files-pri/next", Route { wait: Some(slow), ..Route::file("image/png", &picture()) });
+    let (code, err, _) = run("2");
+    assert!(code == Some(1) && err.starts_with("err network F0000001: "), "{err}");
+    let (code, err, _) = run("10");
+    assert_eq!(code, Some(0), "{err}");
+}
+
+#[test]
+fn saves_only_where_nobody_else_can_write() {
+    use std::os::unix::fs::PermissionsExt;
+    let slack = Slack::start();
+    with_file(&slack, "F0000001", "../../../escape.sh");
+    let shared = slack.home.join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let (code, _, err) = slack.run(&["download", "F0000001", "-o", shared.to_str().unwrap()]);
+    assert!(code == 1 && err.contains("can be changed by other users"), "{err}");
+    let missing = slack.home.join("missing");
+    let (code, _, err) = slack.run(&["download", "F0000001", "-o", missing.to_str().unwrap()]);
+    assert!(code == 1 && err.starts_with("err local: ") && err.contains("No such file"), "{err}");
+    assert!(slack.state().calls.is_empty() && slack.state().gets.is_empty());
+
+    // A name cannot leave the folder.
+    let out = slack.ok(&["download", "F0000001"]);
+    assert!(out.starts_with(&format!("{}/F0000001-escape.sh ", files(&slack).display())), "{out}");
+    assert_eq!(listing(&files(&slack)), ["F0000001-escape.sh"]);
+    assert!(!slack.home.join("escape.sh").exists() && !slack.home.join(".cache/escape.sh").exists());
 }
 
 /// Not a test: the Slack that bench/run.py uses. It reads the workspace as one line

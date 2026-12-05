@@ -11,6 +11,7 @@ edit MSG TEXT        replace the whole text
 edit MSG --sub OLD NEW   replace one exact match, keep formatting
 delete MSG...
 react MSG EMOJI [--remove]
+download FILE|MSG... save attached files, print their paths [-o DIR] [--max 100MB]
 find TEXT            channels and people by name
 api METHOD [k=v...]  any Slack Web API method, JSON output [--body JSON]
 auth                 add or check a token
@@ -64,6 +65,15 @@ EMOJI is a name without colons.
   slka react RiverStoneCloud white_check_mark
 ";
 
+const DOWNLOAD: &str = "\
+download FILE|MSG... [-o DIR] [--max 100MB]
+FILE is an ID such as F0ABC1234 from [file F0ABC1234 a.png 1.2MB], or a file link. MSG saves all files of a message.
+Prints one line per file: path, size, type. Saves to ~/.cache/slka/files, or to the folder -o names.
+Saving the same file again replaces it. Nothing is deleted for you.
+  slka download F0ABC1234
+  slka download RiverStoneCloud -o .
+";
+
 const FIND: &str = "\
 find TEXT
 Lists IDs and names that contain TEXT. Use the ID when a name is not unique.
@@ -92,6 +102,7 @@ pub fn about(command: &str) -> Option<&'static str> {
         "edit" => EDIT,
         "delete" => DELETE,
         "react" => REACT,
+        "download" => DOWNLOAD,
         "find" => FIND,
         "api" => API,
         "auth" => AUTH,

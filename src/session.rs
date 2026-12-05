@@ -261,6 +261,12 @@ impl<'a> Session<'a> {
                 let thread = thread.map(Some);
                 Found::Message(Aim { channel, ts, thread, fingerprint: None })
             }
+            Spec::File(_) => {
+                return Err(Error::Target(
+                    "this is a file. Save it with: slka download ID".into(),
+                    Vec::new(),
+                ));
+            }
             Spec::Handle(_) => {
                 let r = record.ok_or_else(|| Error::Local("a handle without a record".into()))?;
                 let (thread, fingerprint) = (Some(r.thread), Some(r.fingerprint));

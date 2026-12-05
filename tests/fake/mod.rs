@@ -56,6 +56,44 @@ pub struct State {
     pub after: Vec<(String, Change)>,
     /// Answer bad arguments like Slack does. Otherwise they are a bug in `slka`.
     pub lenient: bool,
+    /// `http://127.0.0.1:PORT` of this server.
+    pub origin: String,
+    /// What `files.info` knows.
+    pub files: Vec<Value>,
+    /// What a GET of a path answers.
+    pub routes: Vec<(String, Route)>,
+    /// Every GET that arrived: path, and headers with lower-case names.
+    pub gets: Vec<(String, Vec<(String, String)>)>,
+}
+
+/// The answer to a GET.
+#[derive(Clone)]
+pub struct Route {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    /// Send only this many bytes of the body, then close the connection.
+    pub cut: Option<usize>,
+    /// Wait this long before answering.
+    pub wait: Option<Duration>,
+    /// Wait this long after the cut part, before closing.
+    pub hang: Option<Duration>,
+}
+
+impl Route {
+    pub fn status(status: u16) -> Route {
+        Route { status, headers: Vec::new(), body: b"no".to_vec(), cut: None, wait: None, hang: None }
+    }
+
+    pub fn file(kind: &str, body: &[u8]) -> Route {
+        let headers = vec![("Content-Type".into(), kind.into())];
+        Route { headers, body: body.to_vec(), ..Route::status(200) }
+    }
+
+    pub fn redirect(status: u16, location: &str) -> Route {
+        let headers = vec![("Location".into(), location.into())];
+        Route { headers, body: b"moved".to_vec(), ..Route::status(status) }
+    }
 }
 
 pub type Change = Box<dyn FnOnce(&mut State) + Send>;
@@ -111,6 +149,27 @@ impl State {
         let message = self.get(channel, ts).unwrap();
         message["text"] = text.into();
         message["blocks"] = rich(text);
+    }
+
+    /// A file that `files.info` knows, served at its download address. Returns
+    /// the path of that address.
+    pub fn add_file(&mut self, id: &str, name: &str, kind: &str, body: &[u8]) -> String {
+        let path = format!("/files-pri/{TEAM}-{id}/download");
+        let url = format!("{}{path}", self.origin);
+        self.files.push(json!({"id": id, "name": name, "title": name, "mimetype": kind, "size": body.len(),
+            "mode": "hosted", "is_external": false, "file_access": "visible",
+            "url_private": url, "url_private_download": url}));
+        self.routes.push((path.clone(), Route::file(kind, body)));
+        path
+    }
+
+    pub fn file(&mut self, id: &str) -> &mut Value {
+        self.files.iter_mut().find(|f| f["id"] == id).unwrap()
+    }
+
+    pub fn route(&mut self, path: &str, route: Route) {
+        self.routes.retain(|(p, _)| p != path);
+        self.routes.push((path.to_string(), route));
     }
 
     pub fn count(&self, method: &str) -> usize {
@@ -347,6 +406,10 @@ impl State {
             }
             "conversations.history" => self.history(p),
             "conversations.replies" => self.replies(p),
+            "files.info" => match self.files.iter().find(|f| f["id"] == p["file"].as_str()) {
+                Some(file) => json!({"ok": true, "file": file}),
+                None => error("file_not_found"),
+            },
             "search.messages" => self.search(p),
             "chat.getPermalink" => {
                 let id = p["message_ts"].replace('.', "");
@@ -394,23 +457,17 @@ impl Slack {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let home = std::env::temp_dir().join(format!("slka-cli-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&home).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/api/", listener.local_addr().unwrap());
-        let mut state = State { next: 0, ..State::default() };
-        state.users = vec![user(ME, "sato"), user("U0000002", "tanaka"), user("U0000003", "鈴木 花子")];
-        state.channels = vec![
-            json!({"id": GENERAL, "name": "general", "is_channel": true}),
-            json!({"id": "C0000002", "name": "random", "is_channel": true}),
-        ];
-        let state = Arc::new(Mutex::new(state));
-        let shared = Arc::clone(&state);
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let state = Arc::clone(&shared);
-                std::thread::spawn(move || drop(serve(stream, &state)));
-            }
-        });
-        let slack = Slack { state, url, home };
+        let server = Server::start();
+        {
+            let mut state = server.state.lock().unwrap();
+            state.users = vec![user(ME, "sato"), user("U0000002", "tanaka"), user("U0000003", "鈴木 花子")];
+            state.channels = vec![
+                json!({"id": GENERAL, "name": "general", "is_channel": true}),
+                json!({"id": "C0000002", "name": "random", "is_channel": true}),
+            ];
+        }
+        let url = format!("{}/api/", server.origin);
+        let slack = Slack { state: server.state, url, home };
         let done = slack.run_with(&["auth"], Some(&token()));
         assert!(done.status.success(), "{done:?}");
         slack.state().calls.clear();
@@ -473,6 +530,32 @@ impl Slack {
     }
 }
 
+/// A server on its own port. Another one stands for a host that is not Slack.
+pub struct Server {
+    pub state: Arc<Mutex<State>>,
+    pub origin: String,
+}
+
+impl Server {
+    pub fn start() -> Server {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let state = Arc::new(Mutex::new(State { origin: origin.clone(), ..State::default() }));
+        let shared = Arc::clone(&state);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let state = Arc::clone(&shared);
+                std::thread::spawn(move || drop(serve(stream, &state)));
+            }
+        });
+        Server { state, origin }
+    }
+
+    pub fn gets(&self) -> Vec<(String, Vec<(String, String)>)> {
+        self.state.lock().unwrap().gets.clone()
+    }
+}
+
 impl Drop for Slack {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.home);
@@ -498,18 +581,25 @@ fn serve(stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
         if reader.read_line(&mut line)? == 0 {
             return Ok(());
         }
-        let method = line.split(' ').nth(1).unwrap().trim_start_matches("/api/").to_string();
-        let (mut length, mut authorized) = (0, false);
+        let mut words = line.split(' ');
+        let (verb, path) = (words.next().unwrap().to_string(), words.next().unwrap().to_string());
+        let mut headers = Vec::new();
         loop {
             let mut header = String::new();
             reader.read_line(&mut header)?;
             let Some((name, value)) = header.trim().split_once(": ") else { break };
-            match name.to_lowercase().as_str() {
-                "content-length" => length = value.parse().unwrap(),
-                "authorization" => authorized = value == format!("Bearer {}", token()),
-                _ => {}
-            }
+            headers.push((name.to_lowercase(), value.to_string()));
         }
+        if verb == "GET" {
+            if get(&mut stream, state, path, headers)? {
+                continue;
+            }
+            return Ok(());
+        }
+        let method = path.trim_start_matches("/api/").to_string();
+        let header = |name: &str| headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone());
+        let length = header("content-length").map_or(0, |v| v.parse().unwrap());
+        let authorized = header("authorization") == Some(format!("Bearer {}", token()));
         let mut body = vec![0; length];
         reader.read_exact(&mut body)?;
         let body = String::from_utf8(body).unwrap();
@@ -584,4 +674,35 @@ fn serve(stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
         let extra = if scopes.is_empty() { String::new() } else { format!("X-OAuth-Scopes: {scopes}\r\n") };
         send(&mut stream, 200, &extra, &reply, reply.len())?;
     }
+}
+
+/// Answers a GET from the routes, and records it. False when the connection was
+/// closed on purpose.
+fn get(
+    stream: &mut TcpStream,
+    state: &Mutex<State>,
+    path: String,
+    headers: Vec<(String, String)>,
+) -> std::io::Result<bool> {
+    let route = {
+        let mut s = state.lock().unwrap();
+        s.gets.push((path.clone(), headers));
+        s.routes.iter().find(|(p, _)| *p == path).map(|(_, r)| r.clone())
+    };
+    let route = route.unwrap_or(Route::status(404));
+    if let Some(wait) = route.wait {
+        std::thread::sleep(wait);
+    }
+    let mut head = format!("HTTP/1.1 {} X\r\nContent-Length: {}\r\n", route.status, route.body.len());
+    for (name, value) in &route.headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(&route.body[..route.cut.unwrap_or(route.body.len())])?;
+    stream.flush()?;
+    if let Some(hang) = route.hang {
+        std::thread::sleep(hang);
+    }
+    Ok(route.cut.is_none())
 }

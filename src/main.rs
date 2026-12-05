@@ -2,6 +2,7 @@
 
 mod args;
 mod commands;
+mod download;
 mod error;
 mod handles;
 mod help;

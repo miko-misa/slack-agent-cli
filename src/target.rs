@@ -5,7 +5,7 @@ use jiff::{Timestamp, civil, tz::TimeZone};
 
 use crate::error::{Error, Result};
 use crate::handles;
-use crate::names::{is_channel, is_user};
+use crate::names::{is_channel, is_file, is_user};
 use crate::render::{clean_line, valid_ts};
 
 /// One possible meaning of a name.
@@ -25,6 +25,7 @@ pub enum Spec {
     UserId(String),
     Handle(u64),
     Message { channel: String, ts: String, thread: Option<String> },
+    File(String),
 }
 
 /// A spec, and the workspace a URL names.
@@ -61,6 +62,9 @@ pub fn parse(text: &str) -> Result<Target> {
     }
     if is_user(text) {
         return plain(Spec::UserId(text.into()));
+    }
+    if is_file(text) {
+        return plain(Spec::File(text.into()));
     }
     if handles::looks_like_handle(text) {
         let number = handles::decode(text);
@@ -106,6 +110,7 @@ fn parse_url(url: &str) -> Result<Target> {
             Spec::Message { channel: channel.into(), ts, thread }
         }
         ["team", user] if is_user(user) => Spec::UserId(user.into()),
+        ["files", user, file, ..] if is_user(user) && is_file(file) => Spec::File(file.into()),
         _ => return Err(unknown()),
     };
     Ok(Target { spec, domain })
@@ -169,6 +174,7 @@ mod tests {
         assert_eq!(spec("U0ABC1234"), Spec::UserId("U0ABC1234".into()));
         assert_eq!(spec("C0ABC1234"), Spec::ChannelId("C0ABC1234".into()));
         assert_eq!(spec("C0ABC1234:1733351234.567890"), message("1733351234.567890", None));
+        assert_eq!(spec("F0ABC1234"), Spec::File("F0ABC1234".into()));
         let handle = handles::encode(77).unwrap();
         assert_eq!(spec(&handle), Spec::Handle(77));
         for wrong in ["", "#", "@", "two words", "General", "RiverStone", "a:b", "C0ABC1234:17"] {
@@ -186,6 +192,8 @@ mod tests {
             message("1733351234.567890", Some("1733350000.000100"))
         );
         assert_eq!(spec("https://acme.slack.com/archives/C0ABC1234"), Spec::ChannelId("C0ABC1234".into()));
+        let file = parse("https://acme.slack.com/files/U0ABC1234/F0ABC1234/a_b.png").unwrap();
+        assert_eq!(file, Target { spec: Spec::File("F0ABC1234".into()), domain: Some("acme".into()) });
         let client = parse("https://app.slack.com/client/T0ABC1234/C0ABC1234").unwrap();
         assert_eq!(client, Target { spec: Spec::ChannelId("C0ABC1234".into()), domain: None });
         for wrong in [
@@ -194,6 +202,7 @@ mod tests {
             "https://acme.slack.com/archives/C0ABC1234/p17",
             "https://acme.slack.com/archives/C0ABC1234/p日本語日本語",
             "https://acme.slack.com/",
+            "https://acme.slack.com/files/U0ABC1234/X0ABC1234/a.png",
         ] {
             assert!(parse(wrong).is_err(), "{wrong}");
         }

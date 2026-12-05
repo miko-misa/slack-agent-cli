@@ -29,37 +29,99 @@ fn local(path: &Path, what: impl std::fmt::Display) -> Error {
     Error::Local(format!("~/.config/slka ({name}): {what}"))
 }
 
+/// Checks every folder from the root down to `dir`, `dir` included: each belongs
+/// to `owner` or root, is not a link, and cannot be written by others unless it
+/// is sticky like /tmp, where nobody can move what another user made. Going down
+/// from the root means that each folder is trusted before anything in it is
+/// looked at. `dir` must have no links in it, so a link found here means that
+/// something was swapped in. Other processes of the same user are trusted; they
+/// can read the token anyway.
+fn trusted(dir: &Path, owner: u32) -> std::result::Result<(), String> {
+    if !dir.is_absolute() {
+        return Err("is not a full path".into());
+    }
+    let mut chain: Vec<&Path> = dir.ancestors().collect();
+    chain.reverse();
+    for path in chain {
+        let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+        let shown = || crate::render::clean_line(&path.to_string_lossy());
+        if !meta.is_dir() {
+            return Err(format!("{} is a link or not a directory", shown()));
+        }
+        if meta.uid() != owner && meta.uid() != 0 {
+            return Err(format!("{} belongs to another user", shown()));
+        }
+        if meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0 {
+            return Err(format!("{} can be changed by other users", shown()));
+        }
+    }
+    Ok(())
+}
+
+/// Makes sure that no other user can change what `dir` names or put anything in
+/// it: the folders above are `trusted`, and `dir` belongs to `owner` and only
+/// `owner` can write to it.
+pub fn guarded(dir: &Path, owner: u32) -> std::result::Result<(), String> {
+    trusted(dir, owner)?;
+    let meta = fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+    if meta.uid() != owner {
+        return Err("belongs to another user".into());
+    }
+    if meta.mode() & 0o022 != 0 {
+        return Err("can be changed by other users; run: chmod go-w on it".into());
+    }
+    Ok(())
+}
+
+/// A folder under the home directory that only its owner can open, such as
+/// `~/.config/slka`. Each folder is checked before anything is made in it, so
+/// that a link can never make this create anything outside the home directory.
+/// `None` means it does not exist and `create` is off. Returns the folder and its
+/// owner.
+pub fn private_dir(home: &Path, steps: &[&str], create: bool) -> Result<Option<(PathBuf, u32)>> {
+    let label = format!("~/{}", steps.join("/"));
+    let fail = |what: &dyn std::fmt::Display| Error::Local(format!("{label}: {what}"));
+    let home = home.canonicalize().map_err(|e| Error::Local(format!("home directory: {e}")))?;
+    let owner = fs::metadata(&home).map_err(|e| fail(&e))?.uid();
+    trusted(&home, owner).map_err(|e| Error::Local(format!("home directory: {e}")))?;
+    let mut dir = home.clone();
+    for (i, step) in steps.iter().enumerate() {
+        let here = format!("~/{}", steps[..=i].join("/"));
+        let fail = |what: &dyn std::fmt::Display| Error::Local(format!("{here}: {what}"));
+        let next = dir.join(step);
+        match next.canonicalize() {
+            Ok(real) => dir = real,
+            Err(e) if e.kind() == ErrorKind::NotFound && !create => return Ok(None),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                // Another slka may make it at the same moment; it is checked below.
+                match DirBuilder::new().mode(0o700).create(&next) {
+                    Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(fail(&e)),
+                    _ => {}
+                }
+                dir = next.canonicalize().map_err(|e| fail(&e))?;
+            }
+            Err(e) => return Err(fail(&e)),
+        }
+        if !dir.starts_with(&home) {
+            return Err(fail(&"resolves to a place outside your home directory"));
+        }
+        // Trusted before anything is made in it.
+        trusted(&dir, owner).map_err(|e| fail(&e))?;
+    }
+    guarded(&dir, owner).map_err(|e| fail(&e))?;
+    let meta = fs::metadata(&dir).map_err(|e| fail(&e))?;
+    if meta.mode() & 0o077 != 0 {
+        return Err(fail(&format!("is open to other users; run: chmod 700 {label}")));
+    }
+    Ok(Some((dir, owner)))
+}
+
 impl Store {
     /// Opens the directory, creating it when `create` is set. `None` means it
     /// does not exist, so nothing has been registered yet.
     pub fn open(home: &Path, create: bool) -> Result<Option<Store>> {
-        let home = home.canonicalize().map_err(|e| Error::Local(format!("home directory: {e}")))?;
-        let owner = fs::metadata(&home).map_err(|e| local(&home, e))?.uid();
-        let wanted = home.join(".config").join("slka");
-        // Check each step before making the next one, so that a link can never
-        // make this create anything outside the home directory.
-        let mut dir = home.clone();
-        for step in [&home.join(".config"), &wanted] {
-            match step.canonicalize() {
-                Ok(real) => dir = real,
-                Err(e) if e.kind() == ErrorKind::NotFound && !create => return Ok(None),
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    DirBuilder::new().mode(0o700).create(step).map_err(|e| local(step, e))?;
-                    dir = step.canonicalize().map_err(|e| local(step, e))?;
-                }
-                Err(e) => return Err(local(step, e)),
-            }
-            if !dir.starts_with(&home) {
-                return Err(local(step, "resolves to a place outside your home directory"));
-            }
-        }
-        let meta = fs::metadata(&dir).map_err(|e| local(&dir, e))?;
-        if !meta.is_dir() {
-            return Err(local(&dir, "is not a directory"));
-        }
-        let store = Store { dir, owner };
-        store.check(&store.dir, &meta, "700")?;
-        Ok(Some(store))
+        let found = private_dir(home, &[".config", "slka"], create)?;
+        Ok(found.map(|(dir, owner)| Store { dir, owner }))
     }
 
     fn check(&self, path: &Path, meta: &Metadata, mode: &str) -> Result<()> {
@@ -271,6 +333,38 @@ pub mod tests {
         fs::create_dir(home.0.join("dotfiles")).unwrap();
         symlink(home.0.join("dotfiles"), home.0.join(".config")).unwrap();
         home.store();
+    }
+
+    #[test]
+    fn refuses_a_parent_that_others_can_change() {
+        let home = Home::new();
+        let store = home.store();
+        let config = home.0.join(".config");
+        mode(&config, 0o777);
+        let error = Store::open(&home.0, false).unwrap_err();
+        assert!(error.message().contains("/.config can be changed by other users"), "{error:?}");
+        // A sticky folder such as /tmp is fine.
+        mode(&config, 0o1777);
+        Store::open(&home.0, false).unwrap().unwrap();
+        mode(&config, 0o700);
+        drop(store);
+    }
+
+    #[test]
+    fn a_link_on_the_way_means_a_swap() {
+        let home = Home::new();
+        let real = home.0.canonicalize().unwrap();
+        let owner = fs::metadata(&real).unwrap().uid();
+        fs::create_dir(real.join("a")).unwrap();
+        fs::create_dir(real.join("a/b")).unwrap();
+        assert_eq!(guarded(&real.join("a/b"), owner), Ok(()));
+        symlink(real.join("a"), real.join("link")).unwrap();
+        assert!(
+            guarded(&real.join("link/b"), owner).unwrap_err().ends_with("/link is a link or not a directory")
+        );
+        assert!(guarded(&real.join("link"), owner).unwrap_err().contains("is a link"));
+        assert!(guarded(Path::new("a/b"), owner).is_err());
+        assert!(guarded(&real.join("a/b"), owner + 1).unwrap_err().contains("another user"));
     }
 
     #[test]
