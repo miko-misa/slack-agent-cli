@@ -107,14 +107,17 @@
   - `--version` がタグと `Cargo.toml` の版に一致する。`help` が動く。
   - テスト用の設定 `SLKA_TEST_*` を読むコードが入っていない。`strings` の出力をいったんファイルに書いてから探す。パイプでつなぐと、`grep -q` が先に終わったときに `strings` が SIGPIPE で失敗し、見つけたことを見逃すためである。
   - Linux では静的リンクである。
-  - 作った値のトークンで `slka auth` を実行し、Slack が `invalid_auth` を返す。TLS の証明書の検証を通らないと、この答えは返らない。
+  - 作った値のトークンで `slka auth` を実行し、Slack が `invalid_auth` を返す。証明書の検証を有効にした今の設定で、HTTPS で Slack に届くことの確認である。不正な証明書を拒むことまでは確かめない。
 - ジョブは 3 つに分ける。`build` は読み取りだけ、`attest` は証明の発行だけ、`release` は Release の作成だけの権限を持つ。`release` はタグの push のときだけ動く。各 `.tar.gz` には `slka` と `LICENSE` を入れ、GitHub の build provenance（Sigstore の署名）を付け、`SHA256SUMS` を添える。
 - workflow を手で実行すると、Release を作らずに同じビルドと証明だけを行う。workflow を変えたときの試しに使う。
 - 公開の手順
-  1. 対象のコミットで CI が通っていることを確かめてから、タグを付けて push する。
-  2. 下書きのファイルを落とし、`gh attestation verify` に `--source-ref refs/tags/vX.Y.Z`、`--source-digest <タグのコミットの SHA>`、`--signer-workflow miko-misa/slack-agent-cli/.github/workflows/release.yml` を付けて確かめる。`--repo` だけでは、手で実行した試しの証明も通ってしまう。
-  3. 説明文を入れて、`--latest` を付けて公開する。
-- 下書きの段階で失敗したら、下書きだけを消し、同じコミットで workflow をやり直す。公開した後のタグとファイルは差し替えない。直すときは新しい版を出す。
+  1. 公開するコミットの完全な SHA を先に書き留める。そのコミットで CI が通っていることを確かめてから、タグを付けて push する。
+  2. タグの push で動いた run について、イベントが `push` で、`release` ジョブまで成功したことを確かめる。手で実行した run の証明は、公開の承認にならない。
+  3. 下書きに 4 つの `.tar.gz` と `SHA256SUMS` がそろっていることを確かめる。4 つとも落とし、`SHA256SUMS` と照合する。さらに `gh attestation verify` に `--source-ref refs/tags/vX.Y.Z`、`--source-digest <書き留めた SHA>`、`--signer-workflow miko-misa/slack-agent-cli/.github/workflows/release.yml` を付けて確かめる。`--repo` だけでは、手で実行した試しの証明も通ってしまう。
+  4. 公開の直前に、リモートのタグの指すコミット、run の `headSha`、書き留めた SHA の 3 つが一致することを確かめる。
+  5. 説明文を入れ、`--draft=false --latest` で公開する。
+- 下書きの段階で失敗したら、下書きだけを消し、タグの push で動いた元の run を `gh run rerun RUN_ID` でやり直す。元の run は同じコミットとタグで動く。新しく手で実行しても Release は作られない。タグは消さず、動かさない。
+- 公開した後のタグとファイルは差し替えない。直すときは新しい版を出す。
 - Apple の Developer ID 署名と公証はしない。年会費がかかるためである。ブラウザで落としたものは Gatekeeper に止められることがあるので、README には `curl` の手順を書く。
 - Windows 版は作らない。保存先の権限の確かめ方など、Unix の仕組みに頼っている。
 
