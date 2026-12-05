@@ -38,18 +38,24 @@ ok CloudPaperTable
 
 slka runs on macOS and Linux. The
 [releases page](https://github.com/miko-misa/slack-agent-cli/releases) has
-ready-built copies. Pick your target and put `slka` in `~/.local/bin`, or any
-folder on your `PATH`:
+ready-built copies. Pick your target; this puts `slka` in `~/.local/bin`, which
+must be on your `PATH`:
 
 ```sh
 target=aarch64-apple-darwin  # or x86_64-apple-darwin, x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
-curl -LO https://github.com/miko-misa/slack-agent-cli/releases/latest/download/slka-$target.tar.gz
+mkdir -p ~/.local/bin &&
+curl -fLO https://github.com/miko-misa/slack-agent-cli/releases/latest/download/slka-$target.tar.gz &&
 tar xzf slka-$target.tar.gz -C ~/.local/bin slka
 ```
 
-The copies are not signed by Apple. macOS blocks a copy downloaded in a
-browser; one fetched with `curl` runs. To check that a file was built here,
-run `gh attestation verify slka-$target.tar.gz --repo miko-misa/slack-agent-cli`.
+The copies are not signed or notarized by Apple, so macOS may block one
+downloaded in a browser; fetch it with `curl` as above. Linux needs the
+system CA certificates (the `ca-certificates` package).
+
+To check that a file was built here, use the
+[GitHub CLI](https://cli.github.com), signed in with `gh auth login`, before
+unpacking it:
+`gh attestation verify slka-$target.tar.gz --repo miko-misa/slack-agent-cli`.
 
 Or build it with [Rust](https://rustup.rs) 1.89 or later:
 

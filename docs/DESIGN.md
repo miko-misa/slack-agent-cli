@@ -102,12 +102,21 @@
 
 - `v*` のタグを push すると、`.github/workflows/release.yml` が次の 4 種類をビルドし、下書きの Release に置く。中身を確かめてから公開する。
   - `aarch64-apple-darwin` と `x86_64-apple-darwin`：それぞれの CPU の macOS でビルドする。
-  - `x86_64-unknown-linux-musl` と `aarch64-unknown-linux-musl`：musl で静的にリンクし、glibc の版に縛られないようにする。
-- それぞれの機械で、その target のテストを走らせる。できた実行ファイルについて、`--version` がタグと `Cargo.toml` の版に一致すること、`help` が動くこと、テスト用の設定 `SLKA_TEST_*` を読むコードが入っていないこと、Linux では静的リンクであることを確かめる。
-- 各 `.tar.gz` には `slka` と `LICENSE` を入れる。`SHA256SUMS` を添え、GitHub の build provenance（Sigstore の署名）を付ける。利用者は `gh attestation verify` で、このリポジトリの CI が作ったファイルかを確かめられる。
-- Apple の署名と公証はしない。年会費がかかるためである。ブラウザで落とした実行ファイルは macOS が止めるが、`curl` で落としたものは止めない。README には `curl` の手順を書く。
-- Windows 版は作らない。保存先の権限の確かめ方など、Unix の仕組みに頼っている。
+  - `x86_64-unknown-linux-musl` と `aarch64-unknown-linux-musl`：musl で静的にリンクし、glibc の版に縛られないようにする。証明書はシステムのものを読むので、利用者の環境に CA 証明書が要る。
+- それぞれの機械で、その target のテストを走らせる。配る実行ファイルそのものについて、次を確かめる。
+  - `--version` がタグと `Cargo.toml` の版に一致する。`help` が動く。
+  - テスト用の設定 `SLKA_TEST_*` を読むコードが入っていない。`strings` の出力をいったんファイルに書いてから探す。パイプでつなぐと、`grep -q` が先に終わったときに `strings` が SIGPIPE で失敗し、見つけたことを見逃すためである。
+  - Linux では静的リンクである。
+  - 作った値のトークンで `slka auth` を実行し、Slack が `invalid_auth` を返す。TLS の証明書の検証を通らないと、この答えは返らない。
+- ジョブは 3 つに分ける。`build` は読み取りだけ、`attest` は証明の発行だけ、`release` は Release の作成だけの権限を持つ。`release` はタグの push のときだけ動く。各 `.tar.gz` には `slka` と `LICENSE` を入れ、GitHub の build provenance（Sigstore の署名）を付け、`SHA256SUMS` を添える。
 - workflow を手で実行すると、Release を作らずに同じビルドと証明だけを行う。workflow を変えたときの試しに使う。
+- 公開の手順
+  1. 対象のコミットで CI が通っていることを確かめてから、タグを付けて push する。
+  2. 下書きのファイルを落とし、`gh attestation verify` に `--source-ref refs/tags/vX.Y.Z`、`--source-digest <タグのコミットの SHA>`、`--signer-workflow miko-misa/slack-agent-cli/.github/workflows/release.yml` を付けて確かめる。`--repo` だけでは、手で実行した試しの証明も通ってしまう。
+  3. 説明文を入れて、`--latest` を付けて公開する。
+- 下書きの段階で失敗したら、下書きだけを消し、同じコミットで workflow をやり直す。公開した後のタグとファイルは差し替えない。直すときは新しい版を出す。
+- Apple の Developer ID 署名と公証はしない。年会費がかかるためである。ブラウザで落としたものは Gatekeeper に止められることがあるので、README には `curl` の手順を書く。
+- Windows 版は作らない。保存先の権限の確かめ方など、Unix の仕組みに頼っている。
 
 ## 4. Slack トークンの登録
 

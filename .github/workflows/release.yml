@@ -52,16 +52,25 @@ jobs:
             exit 1
           fi
           bin="target/$TARGET/release/slka"
-          file "$bin"
+          kind=$(file "$bin")
+          echo "$kind"
           test "$("$bin" --version)" = "slka $version"
           "$bin" help > /dev/null
-          if strings "$bin" | grep -q SLKA_TEST; then
+          # Debug builds read SLKA_TEST_* and may send the token to a test server.
+          strings "$bin" > "$RUNNER_TEMP/strings.txt"
+          if grep -q SLKA_TEST "$RUNNER_TEMP/strings.txt"; then
             echo "a release build must not read the test settings"
             exit 1
           fi
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            file "$bin" | grep -q 'static'
+          if [[ "$RUNNER_OS" == Linux && "$kind" != *static* ]]; then
+            echo "the Linux build must be static"
+            exit 1
           fi
+          # Slack answers a made-up token with invalid_auth only after TLS succeeds.
+          home=$(mktemp -d)
+          reply=$(printf 'xoxp-%s-%s\n' 0000000000 0000000000 | HOME="$home" "$bin" auth 2>&1 || true)
+          echo "$reply"
+          [[ "$reply" == "err invalid_auth"* ]]
       - name: Pack
         shell: bash
         env:
@@ -76,12 +85,11 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  release:
+  attest:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: write
       id-token: write
       attestations: write
     steps:
@@ -90,12 +98,26 @@ jobs:
           pattern: slka-*
           merge-multiple: true
           path: dist
-      - run: cd dist && sha256sum slka-*.tar.gz > SHA256SUMS && cat SHA256SUMS
+      - run: cd dist && sha256sum slka-*.tar.gz
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: dist/slka-*.tar.gz
-      - if: github.ref_type == 'tag'
-        env:
+
+  release:
+    needs: attest
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: slka-*
+          merge-multiple: true
+          path: dist
+      - run: cd dist && sha256sum slka-*.tar.gz > SHA256SUMS && cat SHA256SUMS
+      - env:
           GH_TOKEN: ${{ github.token }}
         run: >-
           gh release create "$GITHUB_REF_NAME" dist/*
