@@ -1,0 +1,14 @@
+# Build output
+/target/
+
+# Credentials and local state (never commit these)
+.env
+.env.*
+*.env
+*.token
+/token
+
+# OS / logs
+.DS_Store
+*.log
+__pycache__/

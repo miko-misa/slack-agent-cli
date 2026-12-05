@@ -1,0 +1,44 @@
+# Slack app for your own use: user scopes only, no bot user.
+# Remove any scope you do not want to grant; Slack then rejects those operations.
+display_information:
+  name: slka
+  description: Use Slack from local AI agents as yourself
+oauth_config:
+  scopes:
+    user:
+      # Read
+      - channels:read
+      - channels:history
+      - groups:read
+      - groups:history
+      - im:read
+      - im:history
+      - mpim:read
+      - mpim:history
+      - users:read
+      - usergroups:read
+      - search:read
+      - files:read
+      - reactions:read
+      - pins:read
+      - bookmarks:read
+      - reminders:read
+      - canvases:read
+      # Write
+      - chat:write
+      - reactions:write
+      - im:write
+      - mpim:write
+      - channels:write
+      - groups:write
+      - files:write
+      - pins:write
+      - bookmarks:write
+      - reminders:write
+      - canvases:write
+      - users.profile:write
+settings:
+  org_deploy_enabled: false
+  socket_mode_enabled: false
+  # Rotation cannot be turned off once enabled, and slka does not support it yet.
+  token_rotation_enabled: false
