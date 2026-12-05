@@ -1,0 +1,104 @@
+name: Release
+
+# A v* tag builds slka for macOS and Linux and puts it in a draft release.
+# Running it by hand builds and attests the same files without a release.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      TARGET: ${{ matrix.target }}
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      CC_aarch64_unknown_linux_musl: musl-gcc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - run: rustup toolchain install stable --profile minimal --target "$TARGET" && rustup default stable
+      - run: cargo test --locked --target "$TARGET"
+      - run: cargo build --locked --release --target "$TARGET"
+      - name: Check the executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
+            exit 1
+          fi
+          bin="target/$TARGET/release/slka"
+          file "$bin"
+          test "$("$bin" --version)" = "slka $version"
+          "$bin" help > /dev/null
+          if strings "$bin" | grep -q SLKA_TEST; then
+            echo "a release build must not read the test settings"
+            exit 1
+          fi
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            file "$bin" | grep -q 'static'
+          fi
+      - name: Pack
+        shell: bash
+        env:
+          COPYFILE_DISABLE: 1
+        run: |
+          mkdir dist
+          tar czf "dist/slka-$TARGET.tar.gz" -C "target/$TARGET/release" slka -C "$GITHUB_WORKSPACE" LICENSE
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: slka-${{ matrix.target }}
+          path: dist/slka-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: slka-*
+          merge-multiple: true
+          path: dist
+      - run: cd dist && sha256sum slka-*.tar.gz > SHA256SUMS && cat SHA256SUMS
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/slka-*.tar.gz
+      - if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release create "$GITHUB_REF_NAME" dist/*
+          --repo "$GITHUB_REPOSITORY" --draft --verify-tag
+          --title "slka ${GITHUB_REF_NAME#v}"
+          --notes "slka for macOS and Linux. See the README to install it."

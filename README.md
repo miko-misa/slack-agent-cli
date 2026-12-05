@@ -36,7 +36,22 @@ ok CloudPaperTable
 
 ## Install
 
-You need [Rust](https://rustup.rs) 1.89 or later, on macOS or Linux.
+slka runs on macOS and Linux. The
+[releases page](https://github.com/miko-misa/slack-agent-cli/releases) has
+ready-built copies. Pick your target and put `slka` in `~/.local/bin`, or any
+folder on your `PATH`:
+
+```sh
+target=aarch64-apple-darwin  # or x86_64-apple-darwin, x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
+curl -LO https://github.com/miko-misa/slack-agent-cli/releases/latest/download/slka-$target.tar.gz
+tar xzf slka-$target.tar.gz -C ~/.local/bin slka
+```
+
+The copies are not signed by Apple. macOS blocks a copy downloaded in a
+browser; one fetched with `curl` runs. To check that a file was built here,
+run `gh attestation verify slka-$target.tar.gz --repo miko-misa/slack-agent-cli`.
+
+Or build it with [Rust](https://rustup.rs) 1.89 or later:
 
 ```sh
 cargo install --locked --git https://github.com/miko-misa/slack-agent-cli
