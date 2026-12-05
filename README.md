@@ -53,6 +53,7 @@ It needs the [GitHub CLI](https://cli.github.com), signed in with
 `gh auth login`:
 
 ```sh
+target=aarch64-apple-darwin  # or x86_64-apple-darwin, x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
 mkdir -p ~/.local/bin &&
 curl -fLO https://github.com/miko-misa/slack-agent-cli/releases/latest/download/slka-$target.tar.gz &&
 gh attestation verify slka-$target.tar.gz --repo miko-misa/slack-agent-cli &&
